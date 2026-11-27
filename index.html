@@ -55,16 +55,16 @@ input[type=range]{min-height:32px}
 #show3d{margin-top:10px;width:100%}
 #gal{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;padding:0;background:#000;color:#fff;overflow:hidden}
 #gal::backdrop{background:#000}
-#galStage{position:absolute;inset:0;perspective:1000px;overflow:hidden;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;outline:0}
+#galStage{position:absolute;inset:0;overflow:hidden;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;outline:0}
 #galStage.drag{cursor:grabbing}
+#galZoom{position:absolute;inset:0;perspective:1000px}
 #galRing{position:absolute;left:50%;top:50%;width:0;height:0;transform-style:preserve-3d}
-.gitem{position:absolute;display:flex;align-items:center;justify-content:center}
+.gitem{position:absolute;backface-visibility:hidden;-webkit-backface-visibility:hidden;display:flex;align-items:center;justify-content:center}
 .gitem canvas{max-width:100%;max-height:100%;border-radius:4px}
 .gbar{position:absolute;left:0;right:0;display:flex;justify-content:center;align-items:center;gap:10px;padding:0 12px;pointer-events:none;z-index:2}
 .gbar>*{pointer-events:auto}
 .gbar button{min-width:44px;background:rgba(255,255,255,.16);color:#fff}
 .gtop{top:calc(12px + env(safe-area-inset-top));justify-content:space-between}
-.gbot{bottom:calc(16px + env(safe-area-inset-bottom))}
 #galInfo{font-size:.9rem;color:#bbb}
 </style>
 </head>
@@ -112,9 +112,8 @@ input[type=range]{min-height:32px}
 </main>
 
 <dialog id="gal" aria-label="3D-Vorschau der hochgeladenen Fotos">
-  <div id="galStage" tabindex="0" role="group" aria-label="Foto-Ring. Pfeiltasten drehen und kippen, Plus und Minus zoomen, Escape schließt."><div id="galRing"></div></div>
+  <div id="galStage" tabindex="0" role="group" aria-label="Foto-Ring. Pfeiltasten drehen und kippen, Plus und Minus zoomen, Escape schließt."><div id="galZoom"><div id="galRing"></div></div></div>
   <div class="gbar gtop"><span id="galInfo" role="status"></span><button type="button" id="galClose">Schließen</button></div>
-  <div class="gbar gbot" id="galPager"><button type="button" id="galPrev" aria-label="Vorherige Fotos">‹</button><span id="galPage"></span><button type="button" id="galNext" aria-label="Nächste Fotos">›</button></div>
 </dialog>
 
 <script>
@@ -169,6 +168,7 @@ async function addTiles(files) {
   $('tinfo').textContent = `${tiles.length} Fotos geladen` + (failed ? ` (${failed} nicht lesbar oder über dem Limit von ${MAX_TILES})` : '') +
     (tiles.length && tiles.length < 30 ? ' – mit mehr Fotos wird das Ergebnis deutlich besser.' : '.');
   $('show3d').hidden = !tiles.length;
+  if ($('gal').open) galShow();
   refresh();
 }
 async function setTarget(file) {
@@ -266,34 +266,43 @@ view.addEventListener('keydown', e => {
 const tick = () => new Promise(r => setTimeout(r, 0));
 
 // ---- 3D-Vorschau: hochgeladene Fotos als drehbarer Ring ----
-const PER_PAGE = 36, MIN_SLOTS = 30, SHARP = 360;   // Ring mit drei versetzten Ebenen
-const LEVELS = [-1, 1, 0], JITTER = [0, -0.08, 0.06, 0.09, -0.05, -0.02, 0.04];
-const gal = $('gal'), stage = $('galStage'), ring = $('galRing');
+const MIN_SLOTS = 30, GAP = 0.88;   // Bild füllt 88 % seines Feldes, so kann sich nichts überlappen
+const SHIFT = [0, 0.5, 0.2];          // Höhenversatz der Spalten
+const BUDGET = MOBILE ? 6e6 : 16e6;   // Pixel für alle Vorschaubilder zusammen (Speicher)
+const gal = $('gal'), stage = $('galStage'), zoomer = $('galZoom'), ring = $('galRing');
 const calm = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
-const G = { page: 0, items: [], rot: 0, tilt: -8, zoom: 1, v: 0, raf: 0, run: 0, last: 0, ptrs: new Map(), pinch: 0 };
+const G = { items: [], rows: 3, x: 0, y: 0, rot: 0, tilt: -8, zoom: 1, v: 0, raf: 0, run: 0, last: 0, ptrs: new Map(), pinch: 0 };
 
 function galLayout() {
   const n = G.items.length; if (!n) return;
-  const W = stage.clientWidth, H = stage.clientHeight, k = n * 0.45 / (2 * Math.PI);   // Radius in Kachelbreiten
-  const size = Math.min(180, W / (1.6 * k + 0.6), H / 6), radius = k * size;
-  stage.style.perspective = (radius * 3.5) + 'px';
+  const W = stage.clientWidth, H = stage.clientHeight, rows = G.rows, cols = Math.max(8, Math.ceil(n / rows));
+  const size = Math.min(180, W * 0.92 / (1.56 * cols / (2 * Math.PI) + 0.3), H * 0.7 / (rows + 0.5));
+  const radius = size / (2 * Math.tan(Math.PI / cols));   // jede Spalte ist genau eine Feldbreite breit
+  zoomer.style.perspective = (radius * 3.5) + 'px';
   G.radius = radius;
   G.items.forEach((it, i) => {
-    it.angle = i * 360 / n;
-    const y = (LEVELS[i % 3] + JITTER[i % 7]) * size;
-    it.el.style.width = it.el.style.height = size + 'px';
-    it.el.style.left = it.el.style.top = (-size / 2) + 'px';
-    it.el.style.transform = `translateY(${y}px) rotateY(${it.angle}deg) translateZ(${radius}px)`;
+    const col = Math.floor(i / rows), row = i % rows, box = size * GAP;
+    const y = (row - (rows - 1) / 2 + SHIFT[col % 3] - 0.25) * size;
+    it.el.style.width = it.el.style.height = box + 'px';
+    it.el.style.left = it.el.style.top = (-box / 2) + 'px';
+    it.el.style.transform = `rotateY(${col * 360 / cols}deg) translateZ(${radius}px) translateY(${y}px)`;
   });
   galApply();
 }
 function galApply() {
-  G.tilt = Math.max(-60, Math.min(60, G.tilt));
-  G.zoom = Math.max(0.35, Math.min(3, G.zoom));
-  ring.style.transform = `translateZ(${-G.radius}px) scale3d(${G.zoom},${G.zoom},${G.zoom}) rotateX(${G.tilt}deg) rotateY(${G.rot}deg)`;
-  // hintere Bilder abdunkeln
-  for (const it of G.items) it.el.style.opacity = (0.3 + 0.7 * (1 + Math.cos((it.angle + G.rot) * Math.PI / 180)) / 2).toFixed(3);
+  G.tilt = Math.max(-45, Math.min(45, G.tilt));
+  G.zoom = Math.max(0.5, Math.min(10, G.zoom));
+  const mx = Math.max(0, G.zoom - 1) * stage.clientWidth / 2, my = Math.max(0, G.zoom - 1) * stage.clientHeight / 2;
+  G.x = Math.max(-mx, Math.min(mx, G.x)); G.y = Math.max(-my, Math.min(my, G.y));
+  zoomer.style.transform = `translate(${G.x}px,${G.y}px) scale(${G.zoom})`;
+  ring.style.transform = `rotateX(${G.tilt}deg) translateZ(${-G.radius}px) rotateY(${G.rot}deg)`;
 }
+// Zoomen um den Punkt (px, py), gemessen von der Bildschirmmitte
+function galZoomAt(f, px, py) {
+  const z = Math.max(0.5, Math.min(10, G.zoom * f)), r = z / G.zoom;
+  G.x = px - (px - G.x) * r; G.y = py - (py - G.y) * r; G.zoom = z;
+}
+const galPoint = (x, y) => [x - stage.clientWidth / 2, y - stage.clientHeight / 2];
 function galLoop(now) {
   const dt = Math.min(50, now - (G.last || now)); G.last = now;
   if (!G.ptrs.size) {
@@ -306,6 +315,7 @@ function galLoop(now) {
 }
 // Schärfere Version mit Original-Seitenverhältnis nachladen (nacheinander, spart Speicher)
 async function galSharpen(items, run) {
+  const sharp = Math.max(96, Math.min(360, Math.round(Math.sqrt(BUDGET / items.length))));
   const groups = new Map();   // jedes Foto nur einmal dekodieren, auch wenn es mehrfach im Ring hängt
   for (const it of items) groups.has(it.file) ? groups.get(it.file).push(it) : groups.set(it.file, [it]);
   for (const [file, same] of groups) {
@@ -313,7 +323,7 @@ async function galSharpen(items, run) {
     try {
       const bmp = await createImageBitmap(file);
       if (run === G.run) for (const it of same) {
-        const s = Math.min(1, SHARP / Math.max(bmp.width, bmp.height));
+        const s = Math.min(1, sharp / Math.max(bmp.width, bmp.height));
         it.canvas.width = Math.max(1, Math.round(bmp.width * s)); it.canvas.height = Math.max(1, Math.round(bmp.height * s));
         const x = it.canvas.getContext('2d'); x.imageSmoothingQuality = 'high';
         x.drawImage(bmp, 0, 0, it.canvas.width, it.canvas.height);
@@ -330,40 +340,36 @@ function galClear() {
   for (const it of G.items) it.canvas.width = it.canvas.height = 0;   // Speicher sofort freigeben
   G.items = []; ring.textContent = '';
 }
-function galShow(page) {
+function galShow() {
   galClear();
-  const pages = Math.max(1, Math.ceil(tiles.length / PER_PAGE));
-  G.page = (page + pages) % pages;
-  const from = G.page * PER_PAGE, part = tiles.slice(from, from + PER_PAGE);
-  // wenige Fotos wiederholen, damit der Ring voll wird (durch 3 teilbar, damit die Ebenen aufgehen)
-  const slots = Math.min(PER_PAGE, Math.max(MIN_SLOTS, Math.ceil(part.length / 3) * 3));
+  const n = tiles.length, W = stage.clientWidth, H = stage.clientHeight;
+  G.rows = Math.max(3, Math.round(Math.sqrt(Math.max(n, MIN_SLOTS) * 0.27 * H / W)));
+  // alle Fotos; nur bei sehr wenigen wiederholen, damit ein voller Ring entsteht
+  const slots = n >= MIN_SLOTS ? n : G.rows * Math.ceil(MIN_SLOTS / G.rows);
   G.items = Array.from({ length: slots }, (_, i) => {
-    const t = part[i % part.length];
+    const t = tiles[i % n];
     const el = document.createElement('div'); el.className = 'gitem';
     const canvas = document.createElement('canvas'); canvas.width = canvas.height = T;
     canvas.getContext('2d').drawImage(t.thumb, 0, 0);
     canvas.style.width = '100%';
     el.appendChild(canvas); ring.appendChild(el);
-    return { el, canvas, file: t.file, angle: 0 };
+    return { el, canvas, file: t.file };
   });
-  $('galInfo').textContent = pages > 1 ? `Fotos ${from + 1}–${from + part.length} von ${tiles.length}` : tiles.length === 1 ? '1 Foto' : `${tiles.length} Fotos`;
-  $('galPager').hidden = pages < 2; $('galPager').style.display = pages < 2 ? 'none' : '';
-  $('galPage').textContent = `${G.page + 1} / ${pages}`;
+  $('galInfo').textContent = n === 1 ? '1 Foto' : `${n} Fotos`;
   galLayout();
   galSharpen(G.items, G.run);
 }
 $('show3d').addEventListener('click', () => {
   if (!tiles.length) return;
   gal.showModal();
-  Object.assign(G, { rot: 0, tilt: -8, zoom: 1, v: 0, last: 0, pinch: 0 }); G.ptrs.clear();
-  galShow(0);
+  cancelAnimationFrame(G.raf);
+  Object.assign(G, { x: 0, y: 0, rot: 0, tilt: -8, zoom: 1, v: 0, last: 0, pinch: 0 }); G.ptrs.clear();
+  galShow();
   stage.focus();
   G.raf = requestAnimationFrame(galLoop);
 });
 $('galClose').addEventListener('click', () => gal.close());
-gal.addEventListener('close', () => { cancelAnimationFrame(G.raf); galClear(); G.ptrs.clear(); stage.classList.remove('drag'); });
-$('galPrev').addEventListener('click', () => galShow(G.page - 1));
-$('galNext').addEventListener('click', () => galShow(G.page + 1));
+gal.addEventListener('close', () => { if (gal.open) return; cancelAnimationFrame(G.raf); galClear(); G.ptrs.clear(); stage.classList.remove('drag'); });
 window.addEventListener('resize', () => { if (gal.open) galLayout(); });
 
 stage.addEventListener('pointerdown', e => {
@@ -374,12 +380,13 @@ stage.addEventListener('pointermove', e => {
   const prev = G.ptrs.get(e.pointerId); if (!prev) return;
   G.ptrs.set(e.pointerId, [e.clientX, e.clientY, e.timeStamp]);
   if (G.ptrs.size === 1) {
-    const turn = (e.clientX - prev[0]) * 0.35;
-    G.rot += turn; G.tilt -= (e.clientY - prev[1]) * 0.25;
+    const turn = (e.clientX - prev[0]) * 0.35 / Math.max(1, G.zoom);
+    G.rot += turn; G.tilt -= (e.clientY - prev[1]) * 0.25 / Math.max(1, G.zoom);
     G.v = Math.max(-0.4, Math.min(0.4, turn / Math.max(8, e.timeStamp - prev[2])));
   } else if (G.ptrs.size === 2) {
     const [a, b] = [...G.ptrs.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
-    if (G.pinch) G.zoom *= d / G.pinch;
+    G.x += (e.clientX - prev[0]) / 2; G.y += (e.clientY - prev[1]) / 2;
+    if (G.pinch) galZoomAt(d / G.pinch, ...galPoint((a[0] + b[0]) / 2, (a[1] + b[1]) / 2));
     G.pinch = d; G.v = 0;
   }
   galApply();
@@ -393,15 +400,15 @@ const galUp = e => {
 stage.addEventListener('pointerup', galUp); stage.addEventListener('pointercancel', galUp);
 stage.addEventListener('wheel', e => {
   e.preventDefault();
-  G.zoom *= Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)); galApply();
+  galZoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), ...galPoint(e.clientX, e.clientY)); galApply();
 }, { passive: false });
 stage.addEventListener('keydown', e => {
   if (e.key === 'ArrowLeft') G.rot -= 15;
   else if (e.key === 'ArrowRight') G.rot += 15;
   else if (e.key === 'ArrowUp') G.tilt -= 8;
   else if (e.key === 'ArrowDown') G.tilt += 8;
-  else if (e.key === '+' || e.key === '=') G.zoom *= 1.2;
-  else if (e.key === '-') G.zoom /= 1.2;
+  else if (e.key === '+' || e.key === '=') galZoomAt(1.2, 0, 0);
+  else if (e.key === '-') galZoomAt(1 / 1.2, 0, 0);
   else return;
   e.preventDefault(); G.v = 0; galApply();
 });

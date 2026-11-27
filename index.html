@@ -266,22 +266,21 @@ view.addEventListener('keydown', e => {
 const tick = () => new Promise(r => setTimeout(r, 0));
 
 // ---- 3D-Vorschau: hochgeladene Fotos als drehbarer Ring ----
-const PER_RING = 16, PER_PAGE = PER_RING * 3, SHARP = 360;
+const PER_PAGE = 36, MIN_SLOTS = 30, SHARP = 360;   // Ring mit drei versetzten Ebenen
+const LEVELS = [-1, 1, 0], JITTER = [0, -0.08, 0.06, 0.09, -0.05, -0.02, 0.04];
 const gal = $('gal'), stage = $('galStage'), ring = $('galRing');
 const calm = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
 const G = { page: 0, items: [], rot: 0, tilt: -8, zoom: 1, v: 0, raf: 0, run: 0, last: 0, ptrs: new Map(), pinch: 0 };
 
 function galLayout() {
   const n = G.items.length; if (!n) return;
-  const rows = Math.ceil(n / PER_RING), per = Math.ceil(n / rows), W = stage.clientWidth, H = stage.clientHeight;
-  const size = Math.min(180, W / 4.8, H / (rows * 1.15 + 2.5));
-  const radius = Math.max(8, per) * size * 1.12 / (2 * Math.PI);
+  const W = stage.clientWidth, H = stage.clientHeight, k = n * 0.45 / (2 * Math.PI);   // Radius in Kachelbreiten
+  const size = Math.min(180, W / (1.6 * k + 0.6), H / 6), radius = k * size;
   stage.style.perspective = (radius * 3.5) + 'px';
   G.radius = radius;
   G.items.forEach((it, i) => {
-    const row = Math.floor(i / per), inRow = Math.min(per, n - row * per);
-    it.angle = (i % per) * 360 / inRow + row * 180 / per;
-    const y = (row - (rows - 1) / 2) * size * 1.15;
+    it.angle = i * 360 / n;
+    const y = (LEVELS[i % 3] + JITTER[i % 7]) * size;
     it.el.style.width = it.el.style.height = size + 'px';
     it.el.style.left = it.el.style.top = (-size / 2) + 'px';
     it.el.style.transform = `translateY(${y}px) rotateY(${it.angle}deg) translateZ(${radius}px)`;
@@ -307,11 +306,13 @@ function galLoop(now) {
 }
 // Schärfere Version mit Original-Seitenverhältnis nachladen (nacheinander, spart Speicher)
 async function galSharpen(items, run) {
-  for (const it of items) {
+  const groups = new Map();   // jedes Foto nur einmal dekodieren, auch wenn es mehrfach im Ring hängt
+  for (const it of items) groups.has(it.file) ? groups.get(it.file).push(it) : groups.set(it.file, [it]);
+  for (const [file, same] of groups) {
     if (run !== G.run) return;
     try {
-      const bmp = await createImageBitmap(it.file);
-      if (run === G.run) {
+      const bmp = await createImageBitmap(file);
+      if (run === G.run) for (const it of same) {
         const s = Math.min(1, SHARP / Math.max(bmp.width, bmp.height));
         it.canvas.width = Math.max(1, Math.round(bmp.width * s)); it.canvas.height = Math.max(1, Math.round(bmp.height * s));
         const x = it.canvas.getContext('2d'); x.imageSmoothingQuality = 'high';
@@ -334,7 +335,10 @@ function galShow(page) {
   const pages = Math.max(1, Math.ceil(tiles.length / PER_PAGE));
   G.page = (page + pages) % pages;
   const from = G.page * PER_PAGE, part = tiles.slice(from, from + PER_PAGE);
-  G.items = part.map(t => {
+  // wenige Fotos wiederholen, damit der Ring voll wird (durch 3 teilbar, damit die Ebenen aufgehen)
+  const slots = Math.min(PER_PAGE, Math.max(MIN_SLOTS, Math.ceil(part.length / 3) * 3));
+  G.items = Array.from({ length: slots }, (_, i) => {
+    const t = part[i % part.length];
     const el = document.createElement('div'); el.className = 'gitem';
     const canvas = document.createElement('canvas'); canvas.width = canvas.height = T;
     canvas.getContext('2d').drawImage(t.thumb, 0, 0);
@@ -342,7 +346,7 @@ function galShow(page) {
     el.appendChild(canvas); ring.appendChild(el);
     return { el, canvas, file: t.file, angle: 0 };
   });
-  $('galInfo').textContent = pages > 1 ? `Fotos ${from + 1}–${from + part.length} von ${tiles.length}` : `${tiles.length} Fotos`;
+  $('galInfo').textContent = pages > 1 ? `Fotos ${from + 1}–${from + part.length} von ${tiles.length}` : tiles.length === 1 ? '1 Foto' : `${tiles.length} Fotos`;
   $('galPager').hidden = pages < 2; $('galPager').style.display = pages < 2 ? 'none' : '';
   $('galPage').textContent = `${G.page + 1} / ${pages}`;
   galLayout();

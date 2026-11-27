@@ -293,16 +293,22 @@ function galLayout() {
   }
   galApply();
 }
-// Endlos-Karussell: Spalten bekommen auf der Rückseite die nächsten Fotos, so kommen beim Drehen alle dran
+// Passen alle Fotos in den Ring, bleibt jedes an seinem Platz. Sonst kommen beim Drehen die nächsten nach:
+// getauscht wird nur ganz hinten, wo die Bilder vollständig ausgeblendet sind.
 function galFill() {
-  const n = tiles.length, step = 360 / COLS, front = -G.rot / step;
+  const n = tiles.length, step = 360 / COLS, front = -G.rot / step, swapping = n > G.total;
   for (const it of G.items) {
-    const turn = Math.round((front - it.col) / COLS);
+    const turn = swapping ? Math.round((front - it.col) / COLS) : 0;
     const index = (((turn * G.total + it.nr) % n) + n) % n;
     if (index !== it.index) galSet(it, index);
-    // vorne deckend, nur die Rückseite abgedunkelt
-    const c = Math.cos((it.col * step + G.rot) * Math.PI / 180);
-    const op = c > 0 ? '1' : Math.max(0.25, 0.45 + 0.2 * c).toFixed(2);
+    // vorne deckend, Rückseite abgedunkelt
+    const a = (it.col * step + G.rot) * Math.PI / 180, c = Math.cos(a);
+    let o = c > 0 ? 1 : Math.max(0.25, 0.45 + 0.2 * c);
+    if (swapping) {
+      const fromBack = Math.acos(Math.max(-1, Math.min(1, -c))) * 180 / Math.PI;
+      o *= Math.max(0, Math.min(1, (fromBack - 8) / 30));
+    }
+    const op = o.toFixed(2);
     if (op !== it.op) it.el.style.opacity = it.op = op;
   }
 }
@@ -344,22 +350,24 @@ function galClear() {
   for (const it of G.items) it.canvas.width = it.canvas.height = 0;   // Speicher sofort freigeben
   G.items = []; ring.textContent = '';
 }
-// Je Spalte 1–2 Bilder an zufälliger Höhe; untereinander überschneiden sie sich nie
+// Je Spalte 1–2 Bilder, zufällig versetzt; Paare rücken eng an ihre gemeinsame Mitte und überschneiden sich nie
 function galShow() {
   galClear();
   const counts = [1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2].sort(() => Math.random() - 0.5);
+  const random = (from, to) => from + Math.random() * (to - from);
   let nr = 0;
   counts.forEach((k, col) => {
-    const weights = Array.from({ length: k + 1 }, () => 0.15 + Math.random());
-    const free = LEVELS - k * (CARD + 0.1), sum = weights.reduce((a, b) => a + b, 0);
-    let top = -LEVELS / 2;
+    const shift = k === 2 ? random(-0.28, 0.28) : random(-0.4, 0.4), gap = random(0.03, 0.1);
     for (let row = 0; row < k; row++) {
-      top += free * weights[row] / sum;
       const el = document.createElement('div'); el.className = 'gitem';
       const canvas = document.createElement('canvas');
+      let y = shift;
+      if (k === 2) {
+        y += (row ? 1 : -1) * (CARD + gap) / 2;
+        el.style.alignItems = row ? 'flex-start' : 'flex-end';   // Querformate zur Mitte hin ausrichten
+      }
       el.appendChild(canvas); ring.appendChild(el);
-      G.items.push({ el, canvas, col, y: top + (CARD + 0.1) / 2, nr: nr++, index: -1, op: '' });
-      top += CARD + 0.1;
+      G.items.push({ el, canvas, col, y, nr: nr++, index: -1, op: '' });
     }
   });
   G.total = nr;
